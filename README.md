@@ -1,137 +1,69 @@
 # Poleulizer
-A Masters Project by Giles Lemmon
 
-A pipeline for **localizing utility poles in Vermont dashcam footage**.
+*A master's project by Giles Lemmon.*
 
-Given VAIL-produced annotation batches (XML) and the POV street images they
-reference, the project finds where each labeled pole appears in the image
-sequence and assigns each pole a stable ID — so that, for any pole, you can
-pull every frame and bounding box that shows it.
+A pipeline that **finds and tracks utility poles in Vermont dashcam footage**. It takes route annotations from VAIL, in which each pole is labeled once, and turns them into a pole-centric dataset: for every physical pole, every street-view frame it appears in and the bounding box that is that pole.
 
+## The problem
 
----
-
-## The big idea
-
-VAIL labels each pole **once**, at the frame where the vehicle is right next to
-it — which is the one frame where the pole is *off to the side and out of the
-forward cameras' view*. To actually see the pole, we walk **backwards** through
-earlier frames (while the vehicle was approaching), use the source GPS + heading
-to figure out which frames had the pole in the camera's field of view, then run
-an object detector to draw bounding boxes on it.
+VAIL labels each pole only once, at the frame where the vehicle is beside it. In that frame the pole is outside the forward camera's view. Poleulizer therefore works **backwards** through earlier frames:
 
 ```
-VAIL XML ─► download images ─► build pole catalog
-                │
-                └─► localization (walk back, find frames pole is visible)
-                            │
-                            └─► detection (bounding boxes on those frames)
+route XML ─► download images ─► pole catalog ─► localization ─► detection ─► matching ─► export / evaluate
 ```
 
-Full problem framing: [`documentation/localization_problem.md`](documentation/localization_problem.md).
+1. **Catalog:** each labeled pole gets a stable ID from a 9-character geohash of its location.
+2. **Localization:** using each frame's GPS position and heading, find the earlier frames where the pole falls inside the camera's field of view, and predict the pixel column where it should appear.
+3. **Detection:** run zero-shot [Grounding-DINO](https://huggingface.co/IDEA-Research/grounding-dino-base) ("utility pole") to box every pole in those frames.
+4. **Matching:** assign each localized pole to a detected box near its predicted column (pixel gate 225 px, maximum bearing ±18°, minimum detector score 0.3).
+5. **Export:** per-pole CSVs and image folders with the matched box highlighted, for the full route and for the subset of frames where a pole is *isolated* (alone in the frame).
 
----
+## Results
 
-## Downloading a Route
-This project depends on routes annotated by the maplyzer project. Visit https://maplyzer-annotation.vercel.app
-and select a route. Download the .xml file for that route, and put into the ../data/route_annotations/new_routes
-directory. The project will read this as its primary input for localization/classification of pole.
+Scored against a hand annotation of the St Johnsbury route (US-5):
 
-## The important jobs (where the work happens)
+| Metric | All poles (763) | Isolated poles (176) |
+|---|---|---|
+| Detector recall | 97.0% | 99.2% |
+| Match precision | 62.3% | 81.7% |
+| Match recall | 54.0% | 81.1% |
+| Match F1 | 57.8% | 81.4% |
 
-Each of these is a runnable entry point. Run them in this order.
+Grounding-DINO finds nearly every visible pole. The hard part is deciding **which** box is which pole when several are in view. When a pole is alone in the frame, matching is reliable (F1 81%). Predicted pole positions land a median of about 53 px from the matched box. Calibrated camera intrinsics would tighten that further and are the natural next step. Full reports: [`reports_for_presentation/`](reports_for_presentation/).
 
-| Step | Run this | What it does | Output |
-| --- | --- | --- | --- |
-| **0. Setup** | `python3 project_setup/initalize_project.py` | Creates the `../data/` dirs, downloads images, builds the catalog (steps 1+2 in one shot). | `../data/` tree |
-| **1. Download images** | `python3 scripts/download_street_images.py` | Mirrors every JPG referenced by XMLs in `new_routes/`, then archives the XML to `onboarded_routes/`. Idempotent. | `../data/street_images/*.jpg` |
-| **2. Build catalog** | `python3 scripts/build_pole_catalog.py` | Geohashes every labeled pole into a deduped catalog keyed by `geohash:<9 chars>`. | `../data/pole_catalog/poles.parquet` |
-| **3. Localize** | `python3 localization/localization_pipeline.py` | For each labeled pole, walks back through frames and records every frame where the pole is in the camera FOV. | `../data/localization/observations.parquet` |
-| **4. Detect** | `python3 detection/run_detection.py` | Runs Grounding-DINO on each observation image and caches the bounding boxes. Idempotent (skips cached images). | `../data/detection/bboxes.parquet` |
+## Running it
 
----
-
-## Project layout
-
-```
-poleulizer/
-├── project_setup/
-│   └── initalize_project.py      # JOB: one-shot setup (mkdir data + download + catalog)
-│
-├── scripts/                       # JOBS: data ingest
-│   ├── download_street_images.py # download POV JPGs, archive onboarded XMLs
-│   └── build_pole_catalog.py     # geohash labeled poles into a catalog
-│
-├── localization/
-│   └── localization_pipeline.py  # JOB: which frames show each pole (FOV walk-back)
-│
-├── detection/
-│   ├── run_detection.py          # JOB: cache bounding boxes for observation images
-│   ├── detection_util.py         #   Grounding-DINO wrapper (load + detect)
-│   └── sandbox.py                #   scratch / experiments
-│
-├── dataset_util/
-│   └── annotations_util.py       # XML → pandas DataFrame (load_annotations)
-│
-├── util/                          # shared helpers
-│   ├── localization_utils.py     #   bearing/haversine/in_fov + EXIF GPS reads
-│   ├── geohash.py                #   geohash-9 encoder (no deps)
-│   └── file_utils.py             #   .DS_Store cleanup
-│
-├── config/
-│   └── constants.py              # VAIL rigid-type codes (UTILITY_POLE=2, ...)
-│
-├── documentation/                 # design docs — START HERE
-│   ├── project_overview.md       #   the canonical overview
-│   ├── localization_problem.md   #   the formal problem & geometry
-│   ├── detection_design.md
-│   ├── pole_catalog.md
-│   ├── dataset_documentation.md  #   the VAIL XML schema
-│   └── download_street_images_design.md
-│
-├── info_and_research/             # project plan, meeting notes, methodology
-└── temp_junk/                     # parked code (state-utility GIS matching), not in use
+```bash
+pip install -r requirements.txt
 ```
 
-> **Where the data lives:** all generated data sits *outside* the repo, one level
-> up, in `../data/` — so the repo stays code-only. The pipeline reads and writes
-> there. The XML annotations are the single source of truth; everything else
-> (images on disk, catalog, observations, bboxes) is a regenerable artifact.
+All generated data lives **outside** the repository, in `../data/`, which is created on the first run.
 
----
+1. **Get a route.** Download a route's annotation XML from the [maplyzer annotation tool](https://maplyzer-annotation.vercel.app), or use one of the samples in [`example_routes/`](example_routes/). Put it in `../data/route_annotations/new_routes/`.
+2. **Run the full pipeline** from the repository root:
+   ```bash
+   python3 -m pipelines.onboard_new_routes
+   ```
+   This creates the data directories, downloads the route's street images, then builds the catalog, localizes, detects, matches and exports. Results go to `../data/routes/<route name>/`, and the exported per-pole folders are in `pole_export/`.
+3. **Optional: evaluate.** The first run writes `evaluation/ground_truth_template.csv`. Copy it to `ground_truth.csv`, fill in the correct `true_box_index` for each pole, and re-run to score the matches. You can also score directly with `python3 -m matching.evaluate --batch <route> compare`.
 
-## Loading the results
+Individual stages can be re-run on an onboarded route with `--batch <route name>`, for example `python3 -m matching.visualize_matches --batch <route>` to overlay matches on a frame. Detection runs on Apple Silicon (MPS) by default; set `DEFAULT_DEVICE` in `detection/detection_util.py` to `"cuda"` or `"cpu"` for other hardware.
 
-```python
-import pandas as pd
-from dataset_util.annotations_util import load_annotations, load_right_pole_annotations
+## Layout
 
-annotations = load_annotations()                                  # every annotation row
-poles       = load_right_pole_annotations()                       # just right-side utility-pole rows
-catalog     = pd.read_parquet("../data/pole_catalog/poles.parquet")
-obs         = pd.read_parquet("../data/localization/observations.parquet")
-bboxes      = pd.read_parquet("../data/detection/bboxes.parquet")
-
-# Every detected box joined to its pole/frame observation:
-merged = obs.merge(bboxes, on="image_filename", how="left")
+```
+pipelines/onboard_new_routes.py  main entry point: runs every stage for one route
+project_setup/                   creates ../data/ directories
+scripts/                         image download, pole catalog
+localization/                    field-of-view walk-back
+detection/                       Grounding-DINO wrapper and bbox cache
+matching/                        pole↔box matching, export, evaluation, visualization
+dataset_util/, util/             XML parsing, geometry, geohash
+config/                          paths and constants
+example_routes/                  sample VAIL route annotations
+reports_for_presentation/        evaluation reports
 ```
 
----
+## AI disclosure
 
-## Status & caveats
-
-- **Working today:** image ingest, geohash catalog, FOV-based localization
-  (center camera only for now), and zero-shot Grounding-DINO detection.
-- **Placeholder geometry:** camera FOV/yaw values in `localization_pipeline.py`
-  are estimates. Accurate camera intrinsics + extrinsics from VAIL are the top
-  open blocker — see the "Open questions" in `documentation/localization_problem.md`.
-- **Deferred:** mapping geohash IDs to canonical state-utility IDs (the GIS code
-  in `temp_junk/`) is out of scope for now.
-
-
-## AI Disclosure
-Generative AI was heavily used to generate documentation after the relevant code had been completed. Documentation
-was reviewed after generation. The primary purpose of extensive documentation is to assist in the transfer
-of this work to a future student to build off of. LLMS were also used as a research tool on tasks such as understanding
-APIs that do not have associated documentation, and crawling state websites to source desired information. 
-Also used to generate requirements.txt to load dependencies. 
+Generative AI was used heavily to write documentation after the relevant code was finished, and the documentation was reviewed after generation. The documentation is extensive so that a future student can take over this work. LLMs were also used for research: understanding APIs that have no documentation, and crawling state websites for needed information. They were also used to generate `requirements.txt`.
